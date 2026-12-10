@@ -135,12 +135,17 @@ class SARModel:
     
     def _compute_beam_echo(self, h, incidence_angle, beam_angle, time_gates):
         """
-        Compute echo from a single beam.
+        Compute echo from a single beam using physical algorithms from Mathematica code.
+        
+        This implements the actual SAR echo generation algorithm:
+        1. Compute impulse response through azimuthal integration of antenna gain
+        2. Convolve with compressed pulse shape
+        3. Average over surface roughness distribution
         
         Parameters
         ----------
         h : float
-            Significant wave height
+            Significant wave height (m)
         incidence_angle : float
             Incidence angle (degrees)
         beam_angle : float
@@ -153,21 +158,112 @@ class SARModel:
         beam_echo : ndarray
             Echo values from this beam
         """
-        # Placeholder implementation
-        # The actual algorithm will be extracted from the Mathematica notebooks
+        from . import core_algorithms
         
-        # Simple model: Gaussian-shaped echo modified by beam angle
-        center = len(time_gates) // 2
-        sigma = 0.1 * len(time_gates)
+        # Convert time gates to delay times (in seconds)
+        # Time gates are uniform samples
+        min_time = time_gates[0] if len(time_gates) > 0 else 0.0
+        max_time = time_gates[-1] if len(time_gates) > 0 else 1e-6
         
-        indices = np.arange(len(time_gates))
-        beam_echo = np.exp(-((indices - center) ** 2) / (2 * sigma ** 2))
+        # Create denser time array for computation (improves accuracy)
+        n_comp = max(len(time_gates) * 2, 256)
+        tor_array = np.linspace(min_time, max_time, n_comp)
         
-        # Modulate by beam angle (beam gain decreases off-nadir)
-        beam_gain = 1.0 - 0.1 * np.abs(beam_angle) / 90.0
-        beam_gain = np.maximum(beam_gain, 0.1)  # Ensure positive
+        # Compute impulse response (antenna + aperture weighting + beam integration)
+        # This is the critical step that determines beam shape
+        impulse_response = np.zeros(len(tor_array))
         
-        beam_echo = beam_echo * beam_gain * (1.0 + 0.05 * h)
+        for i, tor in enumerate(tor_array):
+            # Only compute for positive times
+            if tor > 0:
+                # Use core_algorithms to compute beam impulse response
+                # This includes antenna gain pattern integration
+                impulse_response[i] = core_algorithms.BeamImpulseResponse.integrate_beam(
+                    tor, 
+                    baseline=0.0,  # SAR mode (no interferometry)
+                    num_beams=self.params.num_beams,
+                    window_type=self.params.window_type
+                )
+        
+        # Convolve with compressed pulse shape
+        # The pulse shape determines the time resolution
+        pulse_response = core_algorithms.FFTConvolution.pulse_convolve(
+            impulse_response, 
+            num_samples=len(impulse_response)
+        )
+        
+        # Average over surface roughness distribution
+        # This accounts for scattering from an undulating sea surface
+        sigma = h / 4.0  # RMS surface height from significant wave height
+        
+        # Gaussian surface roughness averaging
+        roughness_response = np.zeros_like(pulse_response)
+        
+        # Numerical integration over roughness using Gaussian quadrature-like approach
+        # Sample surface elevation distribution
+        n_height_samples = 20
+        height_values = np.linspace(-3 * sigma, 3 * sigma, n_height_samples)
+        height_weights = core_algorithms.SurfaceRoughness.gaussian_pdf(height_values, sigma)
+        height_weights = height_weights / np.sum(height_weights)  # Normalize
+        
+        for height, weight in zip(height_values, height_weights):
+            # Time shift due to surface elevation
+            # Higher surfaces -> earlier echo time
+            # Approximate effect: shift echo by height-dependent delay
+            delay_time = height / constants.SPEED_OF_LIGHT
+            delay_samples = int(delay_time / (tor_array[1] - tor_array[0]) if len(tor_array) > 1 else 0)
+            
+            if delay_samples == 0:
+                # No significant shift, add directly
+                roughness_response += weight * pulse_response
+            else:
+                # Shift echo and add
+                shifted = np.roll(pulse_response, delay_samples)
+                # Zero out wrapped-around values
+                if delay_samples > 0:
+                    shifted[:delay_samples] = 0
+                elif delay_samples < 0:
+                    shifted[delay_samples:] = 0
+                roughness_response += weight * shifted
+        
+        # Interpolate back to original time gate resolution
+        # Create interpolation function
+        from scipy.interpolate import interp1d
+        
+        # Only interpolate for valid (non-zero) response range
+        valid_idx = roughness_response > 0
+        if np.any(valid_idx):
+            # Get valid time-response pairs
+            valid_times = tor_array[valid_idx]
+            valid_response = roughness_response[valid_idx]
+            
+            if len(valid_times) > 1:
+                # Create interpolation function
+                f_interp = interp1d(valid_times, valid_response, 
+                                   kind='linear', 
+                                   bounds_error=False, 
+                                   fill_value=0.0)
+                
+                # Evaluate at original time gate locations
+                beam_echo = f_interp(time_gates)
+            else:
+                # Only one valid point, use constant
+                beam_echo = np.full_like(time_gates, valid_response[0])
+        else:
+            # No valid response, return zeros
+            beam_echo = np.zeros_like(time_gates)
+        
+        # Ensure non-negative (physical constraint)
+        beam_echo = np.maximum(beam_echo, 0.0)
+        
+        # Apply beam-angle-dependent gain reduction
+        # Beams off-nadir have reduced sensitivity
+        beam_angle_rad = np.radians(beam_angle)
+        # Approximate antenna gain pattern at beam angle
+        beam_gain_factor = np.exp(-0.5 * (beam_angle_rad / 0.015) ** 2)  # Gaussian falloff
+        beam_gain_factor = np.maximum(beam_gain_factor, 0.01)  # Ensure non-zero
+        
+        beam_echo = beam_echo * beam_gain_factor
         
         return beam_echo
 
